@@ -13,6 +13,14 @@ export class ConnectivityMap {
     }
   }
 
+  private getNextNetId(): string {
+    let netIndex = Object.keys(this.netMap).length
+    while (Object.hasOwn(this.netMap, `connectivity_net${netIndex}`)) {
+      netIndex++
+    }
+    return `connectivity_net${netIndex}`
+  }
+
   addConnections(connections: string[][]) {
     for (const connection of connections) {
       const existingNets = new Set<string>()
@@ -29,18 +37,14 @@ export class ConnectivityMap {
 
       if (existingNets.size === 0) {
         // If no existing nets found, create a new one
-        targetNetId = `connectivity_net${Object.keys(this.netMap).length}`
+        targetNetId = this.getNextNetId()
         this.netMap[targetNetId] = []
       } else if (existingNets.size === 1) {
         // If only one existing net found, use it
-        targetNetId =
-          existingNets.values().next().value ??
-          `connectivity_net${Object.keys(this.netMap).length}`
+        targetNetId = existingNets.values().next().value ?? this.getNextNetId()
       } else {
         // If multiple nets found, merge them
-        targetNetId =
-          existingNets.values().next().value ??
-          `connectivity_net${Object.keys(this.netMap).length}`
+        targetNetId = existingNets.values().next().value ?? this.getNextNetId()
         for (const netId of existingNets) {
           if (netId !== targetNetId) {
             this.netMap[targetNetId].push(...this.netMap[netId])
@@ -69,20 +73,35 @@ export class ConnectivityMap {
   }
 
   getIdsConnectedToNet(netId: string): string[] {
-    return this.netMap[netId] || []
+    return Object.hasOwn(this.netMap, netId) ? (this.netMap[netId] ?? []) : []
   }
 
   getNetConnectedToId(id: string): string | undefined {
-    return this.idToNetMap[id]
+    return Object.hasOwn(this.idToNetMap, id) ? this.idToNetMap[id] : undefined
   }
 
   areIdsConnected(id1: string, id2: string): boolean {
     if (id1 === id2) return true
     const netId1 = this.getNetConnectedToId(id1)
-    if (!netId1) return false
     const netId2 = this.getNetConnectedToId(id2)
-    if (!netId2) return false
-    return netId1 === netId2 || netId2 === id1 || netId2 === id1
+    if (netId1 !== undefined && netId2 !== undefined) {
+      if (netId1 === netId2 || netId2 === id1 || netId1 === id2) return true
+    }
+    const members1 =
+      netId1 !== undefined
+        ? this.netMap[netId1]
+        : Object.hasOwn(this.netMap, id1)
+          ? this.netMap[id1]
+          : undefined
+    const members2 =
+      netId2 !== undefined
+        ? this.netMap[netId2]
+        : Object.hasOwn(this.netMap, id2)
+          ? this.netMap[id2]
+          : undefined
+    return (
+      members1 !== undefined && members1.length > 0 && members1 === members2
+    )
   }
 
   areAllIdsConnected(ids: string[]): boolean {
