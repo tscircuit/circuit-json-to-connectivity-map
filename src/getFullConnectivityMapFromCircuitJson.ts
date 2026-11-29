@@ -77,10 +77,17 @@ export const getFullConnectivityMapFromCircuitJson = (
         break
       }
       case "pcb_via": {
+        const parentPcbTrace = element.pcb_trace_id
+          ? db.pcb_trace.get(element.pcb_trace_id)
+          : null
+        const parentTraceSourceOwnerId = parentPcbTrace
+          ? (parentPcbTrace.source_trace_id ??
+            getDeclaredComponentCopperSourceId(parentPcbTrace, db))
+          : null
         const sourceOwnerId =
           element.source_trace_id ??
           element.source_net_id ??
-          element.pcb_trace_id ??
+          parentTraceSourceOwnerId ??
           getDeclaredComponentCopperSourceId(element, db)
         if (sourceOwnerId) connections.push([element.pcb_via_id, sourceOwnerId])
         break
