@@ -1,7 +1,195 @@
-import type { AnyCircuitElement, PCBPort, PCBTrace } from "circuit-json"
-import { ConnectivityMap } from "./ConnectivityMap"
 import { doesLineIntersectLine } from "@tscircuit/math-utils"
+import type {
+  AnyCircuitElement,
+  LayerRef,
+  PCBPort,
+  PCBTrace,
+  PcbTraceRoutePoint,
+} from "circuit-json"
+import { ConnectivityMap } from "./ConnectivityMap"
 import { findConnectedNetworks } from "./findConnectedNetworks"
+
+type CopperPoint = { x: number; y: number }
+
+type CopperSegment = {
+  a: CopperPoint
+  b: CopperPoint
+  layer: LayerRef
+  width: number
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+  finiteBounds: boolean
+}
+
+/** Build a copper segment with precomputed finite bounds for fast rejection. */
+function createCopperSegment(
+  a: CopperPoint,
+  b: CopperPoint,
+  layer: LayerRef,
+  width: number,
+): CopperSegment {
+  const minX = Math.min(a.x, b.x)
+  const minY = Math.min(a.y, b.y)
+  const maxX = Math.max(a.x, b.x)
+  const maxY = Math.max(a.y, b.y)
+  return {
+    a,
+    b,
+    layer,
+    width,
+    minX,
+    minY,
+    maxX,
+    maxY,
+    finiteBounds:
+      Number.isFinite(minX) &&
+      Number.isFinite(minY) &&
+      Number.isFinite(maxX) &&
+      Number.isFinite(maxY),
+  }
+}
+
+/** Extract the copper segment connecting two consecutive route points, if any. */
+function getTransitionCopperSegment(
+  point: PcbTraceRoutePoint,
+  next: PcbTraceRoutePoint,
+): CopperSegment | null {
+  if (point.route_type === "wire") {
+    if (next.route_type === "wire") {
+      return point.layer === next.layer
+        ? createCopperSegment(point, next, point.layer, point.width)
+        : null
+    }
+    if (next.route_type === "via") {
+      return createCopperSegment(point, next, point.layer, point.width)
+    }
+    return point.layer === next.start_layer
+      ? createCopperSegment(point, next.start, point.layer, point.width)
+      : null
+  }
+
+  if (point.route_type === "via") {
+    if (next.route_type === "wire") {
+      return createCopperSegment(point, next, next.layer, next.width)
+    }
+    if (
+      next.route_type === "through_pad" &&
+      (next.start_layer === point.from_layer ||
+        next.start_layer === point.to_layer)
+    ) {
+      return createCopperSegment(
+        point,
+        next.start,
+        next.start_layer,
+        next.width,
+      )
+    }
+    return null
+  }
+
+  if (next.route_type === "wire") {
+    return point.end_layer === next.layer
+      ? createCopperSegment(point.end, next, next.layer, next.width)
+      : null
+  }
+  if (next.route_type === "via") {
+    return point.end_layer === next.from_layer ||
+      point.end_layer === next.to_layer
+      ? createCopperSegment(point.end, next, point.end_layer, point.width)
+      : null
+  }
+  return point.end_layer === next.start_layer
+    ? createCopperSegment(point.end, next.start, point.end_layer, point.width)
+    : null
+}
+
+/** Extract per-layer copper primitives for wire, via, and through_pad route points. */
+function getTraceCopperSegments(trace: PCBTrace): CopperSegment[] {
+  const segments: CopperSegment[] = []
+  const { route } = trace
+
+  for (let i = 0; i < route.length; i++) {
+    const point = route[i]
+    const prev = i > 0 ? route[i - 1] : undefined
+    const next = i + 1 < route.length ? route[i + 1] : undefined
+
+    if (point.route_type === "via") {
+      const viaDiameter = point.outer_diameter ?? point.hole_diameter ?? 0
+      const viaLayers = new Set<LayerRef>([point.from_layer, point.to_layer])
+      // Include adjacent wire layers so through-hole inner-layer entries get via copper.
+      if (prev?.route_type === "wire") viaLayers.add(prev.layer)
+      if (next?.route_type === "wire") viaLayers.add(next.layer)
+      for (const layer of viaLayers) {
+        segments.push(createCopperSegment(point, point, layer, viaDiameter))
+      }
+    } else if (point.route_type === "through_pad") {
+      segments.push(
+        createCopperSegment(
+          point.start,
+          point.end,
+          point.start_layer,
+          point.width,
+        ),
+      )
+      if (point.end_layer !== point.start_layer) {
+        segments.push(
+          createCopperSegment(
+            point.start,
+            point.end,
+            point.end_layer,
+            point.width,
+          ),
+        )
+      }
+    }
+
+    if (!next) continue
+    const transitionSegment = getTransitionCopperSegment(point, next)
+    if (transitionSegment) {
+      segments.push(transitionSegment)
+    }
+  }
+
+  return segments
+}
+
+/** Check whether any pair of same-layer copper primitives intersects. */
+function areCopperSegmentListsConnected(
+  segments1: CopperSegment[],
+  segments2: CopperSegment[],
+): boolean {
+  for (const seg1 of segments1) {
+    for (const seg2 of segments2) {
+      if (seg1.layer !== seg2.layer) continue
+
+      // Reject distant pairs before the unchanged continuous predicate.
+      const lineThickness = (seg1.width + seg2.width) / 2
+      const expansion = Math.max(0, lineThickness) + 1e-9
+      if (
+        seg1.finiteBounds &&
+        seg2.finiteBounds &&
+        Number.isFinite(lineThickness) &&
+        (seg2.minX > seg1.maxX + expansion ||
+          seg2.maxX < seg1.minX - expansion ||
+          seg2.minY > seg1.maxY + expansion ||
+          seg2.maxY < seg1.minY - expansion)
+      ) {
+        continue
+      }
+
+      if (
+        doesLineIntersectLine([seg1.a, seg1.b], [seg2.a, seg2.b], {
+          lineThickness,
+        })
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
 
 /**
  * A PCB Connectivity Map is a connectivity map that has analyzed what traces and ports are actually connected on the
@@ -48,12 +236,15 @@ export class PcbConnectivityMap {
   private _buildTraceConnectivityMap(): ConnectivityMap {
     const connections: string[][] = []
     const traceIds = Array.from(this.traceIdToElm.keys())
+    const segmentsByTrace = traceIds.map((traceId) =>
+      getTraceCopperSegments(this.traceIdToElm.get(traceId)!),
+    )
 
     for (let i = 0; i < traceIds.length; i++) {
       for (let j = i + 1; j < traceIds.length; j++) {
-        const trace1 = this.traceIdToElm.get(traceIds[i])!
-        const trace2 = this.traceIdToElm.get(traceIds[j])!
-        if (this._arePcbTracesConnected(trace1, trace2)) {
+        if (
+          areCopperSegmentListsConnected(segmentsByTrace[i], segmentsByTrace[j])
+        ) {
           connections.push([traceIds[i], traceIds[j]])
         }
       }
@@ -94,61 +285,10 @@ export class PcbConnectivityMap {
   }
 
   _arePcbTracesConnected(trace1: PCBTrace, trace2: PCBTrace): boolean {
-    for (let i = 0; i < trace1.route.length - 1; i++) {
-      const segment1A = trace1.route[i]
-      const segment1B = trace1.route[i + 1]
-      if (segment1A.route_type !== "wire") continue
-      if (segment1B.route_type !== "wire") continue
-      if (segment1A.layer !== segment1B.layer) continue
-      const minX = Math.min(segment1A.x, segment1B.x)
-      const minY = Math.min(segment1A.y, segment1B.y)
-      const maxX = Math.max(segment1A.x, segment1B.x)
-      const maxY = Math.max(segment1A.y, segment1B.y)
-      const finiteBounds =
-        Number.isFinite(minX) &&
-        Number.isFinite(minY) &&
-        Number.isFinite(maxX) &&
-        Number.isFinite(maxY)
-      for (let j = 0; j < trace2.route.length - 1; j++) {
-        const segment2A = trace2.route[j]
-        const segment2B = trace2.route[j + 1]
-
-        if (segment2A.route_type !== "wire") continue
-        if (segment2B.route_type !== "wire") continue
-        if (segment2A.layer !== segment2B.layer) continue
-        if (segment1A.layer !== segment2A.layer) continue
-
-        // Reject distant pairs before the unchanged continuous predicate.
-        const lineThickness = (segment1A.width + segment2A.width) / 2
-        const expansion = Math.max(0, lineThickness) + 1e-9
-        if (
-          finiteBounds &&
-          Number.isFinite(segment2A.x) &&
-          Number.isFinite(segment2A.y) &&
-          Number.isFinite(segment2B.x) &&
-          Number.isFinite(segment2B.y) &&
-          Number.isFinite(lineThickness) &&
-          (Math.min(segment2A.x, segment2B.x) > maxX + expansion ||
-            Math.max(segment2A.x, segment2B.x) < minX - expansion ||
-            Math.min(segment2A.y, segment2B.y) > maxY + expansion ||
-            Math.max(segment2A.y, segment2B.y) < minY - expansion)
-        )
-          continue
-
-        // Check if lines are overlapping
-        const isOverlapping = doesLineIntersectLine(
-          [segment1A, segment1B],
-          [segment2A, segment2B],
-          {
-            lineThickness,
-          },
-        )
-        if (isOverlapping) {
-          return true
-        }
-      }
-    }
-    return false
+    return areCopperSegmentListsConnected(
+      getTraceCopperSegments(trace1),
+      getTraceCopperSegments(trace2),
+    )
   }
 
   areTracesConnected(traceId1: string, traceId2: string): boolean {
