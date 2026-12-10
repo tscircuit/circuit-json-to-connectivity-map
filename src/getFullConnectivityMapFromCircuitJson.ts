@@ -85,6 +85,8 @@ export const getFullConnectivityMapFromCircuitJson = (
         if (sourceOwnerId) connections.push([element.pcb_via_id, sourceOwnerId])
         break
       }
+    } else if (element.type === "source_component_internal_connection") {
+      connections.push(element.source_port_ids)
     }
   }
 
