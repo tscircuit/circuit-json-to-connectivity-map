@@ -34,10 +34,20 @@ const branch: PCBTrace = {
   ],
 }
 
-test("a trace ending on a via layer its trunk does not route on is left unconnected", () => {
+test("a trace ending on a via layer its trunk does not route on connects through the barrel", () => {
   const connectivityMap = new PcbConnectivityMap([
     trunk,
     via,
+    branch,
+  ] as AnyCircuitElement[])
+
+  expect(connectivityMap.areTracesConnected("trunk", "branch")).toBe(true)
+})
+
+test("a blind via does not reach a trace on a layer it is not drilled through", () => {
+  const connectivityMap = new PcbConnectivityMap([
+    trunk,
+    { ...via, layers: ["top", "inner1"] },
     branch,
   ] as AnyCircuitElement[])
 

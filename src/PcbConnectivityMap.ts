@@ -1,6 +1,9 @@
-import type { AnyCircuitElement, PCBPort, PCBTrace } from "circuit-json"
+import type { AnyCircuitElement, PCBPort, PCBTrace, PcbVia } from "circuit-json"
 import { ConnectivityMap } from "./ConnectivityMap"
-import { doesLineIntersectLine } from "@tscircuit/math-utils"
+import {
+  doesLineIntersectLine,
+  pointToSegmentDistance,
+} from "@tscircuit/math-utils"
 import { findConnectedNetworks } from "./findConnectedNetworks"
 
 /**
@@ -14,15 +17,18 @@ export class PcbConnectivityMap {
   circuitJson: AnyCircuitElement[]
   traceIdToElm: Map<string, PCBTrace>
   portIdToElm: Map<string, PCBPort>
+  viaIdToElm: Map<string, PcbVia>
   connMap: ConnectivityMap
 
   constructor(circuitJson?: AnyCircuitElement[]) {
     this.circuitJson = circuitJson || []
     this.traceIdToElm = new Map()
     this.portIdToElm = new Map()
+    this.viaIdToElm = new Map()
     if (circuitJson) {
       this._buildTraceMap()
       this._buildPortMap()
+      this._buildViaMap()
       this.connMap = this._buildTraceConnectivityMap()
     } else {
       this.connMap = new ConnectivityMap({})
@@ -33,6 +39,14 @@ export class PcbConnectivityMap {
     for (const element of this.circuitJson) {
       if (element.type === "pcb_port") {
         this.portIdToElm.set(element.pcb_port_id, element as PCBPort)
+      }
+    }
+  }
+
+  private _buildViaMap() {
+    for (const element of this.circuitJson) {
+      if (element.type === "pcb_via") {
+        this.viaIdToElm.set(element.pcb_via_id, element as PcbVia)
       }
     }
   }
@@ -56,6 +70,16 @@ export class PcbConnectivityMap {
         if (this._arePcbTracesConnected(trace1, trace2)) {
           connections.push([traceIds[i], traceIds[j]])
         }
+      }
+    }
+
+    // A drilled via joins every trace that reaches its barrel, on any layer the barrel spans.
+    for (const via of this.viaIdToElm.values()) {
+      const touching = traceIds.filter((traceId) =>
+        this._doesTraceTouchVia(this.traceIdToElm.get(traceId)!, via),
+      )
+      for (const traceId of touching.slice(1)) {
+        connections.push([touching[0], traceId])
       }
     }
 
@@ -147,6 +171,32 @@ export class PcbConnectivityMap {
           return true
         }
       }
+    }
+    return false
+  }
+
+  /**
+   * A trace reaches a via when one of its via route points sits on the via pad, or when one of
+   * its wire segments overlaps the pad on a layer the via is drilled through.
+   */
+  _doesTraceTouchVia(trace: PCBTrace, via: PcbVia): boolean {
+    const center = { x: via.x, y: via.y }
+    const padRadius = via.outer_diameter / 2
+    for (let i = 0; i < trace.route.length; i++) {
+      const point = trace.route[i]
+      if (point.route_type === "via") {
+        if (Math.hypot(point.x - via.x, point.y - via.y) <= padRadius) {
+          return true
+        }
+        continue
+      }
+      const next = trace.route[i + 1]
+      if (point.route_type !== "wire" || next?.route_type !== "wire") continue
+      if (point.layer !== next.layer || !via.layers.includes(point.layer)) {
+        continue
+      }
+      const reach = padRadius + Math.max(point.width, next.width) / 2
+      if (pointToSegmentDistance(center, point, next) <= reach) return true
     }
     return false
   }
