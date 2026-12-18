@@ -1,6 +1,9 @@
-import type { AnyCircuitElement, PCBPort, PCBTrace } from "circuit-json"
+import type { AnyCircuitElement, PCBPort, PCBTrace, PcbVia } from "circuit-json"
 import { ConnectivityMap } from "./ConnectivityMap"
-import { doesLineIntersectLine } from "@tscircuit/math-utils"
+import {
+  doesLineIntersectLine,
+  pointToSegmentDistance,
+} from "@tscircuit/math-utils"
 import { findConnectedNetworks } from "./findConnectedNetworks"
 
 /**
@@ -56,6 +59,32 @@ export class PcbConnectivityMap {
         if (this._arePcbTracesConnected(trace1, trace2)) {
           connections.push([traceIds[i], traceIds[j]])
         }
+      }
+    }
+
+    // A drilled via joins every trace that reaches its barrel, on any layer the barrel spans.
+    const traces = Array.from(this.traceIdToElm.values())
+    const traceBounds = traces.map((trace) => this._getTraceCopperBounds(trace))
+    for (const via of this.circuitJson) {
+      if (via.type !== "pcb_via") continue
+      const padRadius = via.outer_diameter / 2
+      const touching: string[] = []
+      for (let i = 0; i < traces.length; i++) {
+        const bounds = traceBounds[i]
+        if (
+          via.x < bounds.minX - padRadius ||
+          via.x > bounds.maxX + padRadius ||
+          via.y < bounds.minY - padRadius ||
+          via.y > bounds.maxY + padRadius
+        ) {
+          continue
+        }
+        if (this._doesTraceTouchVia(traces[i], via)) {
+          touching.push(traces[i].pcb_trace_id)
+        }
+      }
+      for (const traceId of touching.slice(1)) {
+        connections.push([touching[0], traceId])
       }
     }
 
@@ -147,6 +176,70 @@ export class PcbConnectivityMap {
           return true
         }
       }
+    }
+    return false
+  }
+
+  /** The box around a trace's route points, grown by half its widest wire. */
+  _getTraceCopperBounds(trace: PCBTrace): {
+    minX: number
+    minY: number
+    maxX: number
+    maxY: number
+  } {
+    const bounds = {
+      minX: Infinity,
+      minY: Infinity,
+      maxX: -Infinity,
+      maxY: -Infinity,
+    }
+    let halfWidth = 0
+    for (const point of trace.route) {
+      const corners: { x: number; y: number }[] = []
+      if (point.route_type === "through_pad") {
+        corners.push(point.start, point.end)
+      } else {
+        corners.push(point)
+      }
+      for (const corner of corners) {
+        bounds.minX = Math.min(bounds.minX, corner.x)
+        bounds.minY = Math.min(bounds.minY, corner.y)
+        bounds.maxX = Math.max(bounds.maxX, corner.x)
+        bounds.maxY = Math.max(bounds.maxY, corner.y)
+      }
+      if (point.route_type !== "via") {
+        halfWidth = Math.max(halfWidth, point.width / 2)
+      }
+    }
+    bounds.minX -= halfWidth
+    bounds.minY -= halfWidth
+    bounds.maxX += halfWidth
+    bounds.maxY += halfWidth
+    return bounds
+  }
+
+  /**
+   * A trace reaches a via when one of its via route points sits on the via pad, or when one of
+   * its wire segments overlaps the pad on a layer the via is drilled through.
+   */
+  _doesTraceTouchVia(trace: PCBTrace, via: PcbVia): boolean {
+    const center = { x: via.x, y: via.y }
+    const padRadius = via.outer_diameter / 2
+    for (let i = 0; i < trace.route.length; i++) {
+      const point = trace.route[i]
+      if (point.route_type === "via") {
+        if (Math.hypot(point.x - via.x, point.y - via.y) <= padRadius) {
+          return true
+        }
+        continue
+      }
+      const next = trace.route[i + 1]
+      if (point.route_type !== "wire" || next?.route_type !== "wire") continue
+      if (point.layer !== next.layer || !via.layers.includes(point.layer)) {
+        continue
+      }
+      const reach = padRadius + Math.max(point.width, next.width) / 2
+      if (pointToSegmentDistance(center, point, next) <= reach) return true
     }
     return false
   }
