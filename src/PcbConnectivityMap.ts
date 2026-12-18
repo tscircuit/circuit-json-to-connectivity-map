@@ -17,18 +17,15 @@ export class PcbConnectivityMap {
   circuitJson: AnyCircuitElement[]
   traceIdToElm: Map<string, PCBTrace>
   portIdToElm: Map<string, PCBPort>
-  viaIdToElm: Map<string, PcbVia>
   connMap: ConnectivityMap
 
   constructor(circuitJson?: AnyCircuitElement[]) {
     this.circuitJson = circuitJson || []
     this.traceIdToElm = new Map()
     this.portIdToElm = new Map()
-    this.viaIdToElm = new Map()
     if (circuitJson) {
       this._buildTraceMap()
       this._buildPortMap()
-      this._buildViaMap()
       this.connMap = this._buildTraceConnectivityMap()
     } else {
       this.connMap = new ConnectivityMap({})
@@ -39,14 +36,6 @@ export class PcbConnectivityMap {
     for (const element of this.circuitJson) {
       if (element.type === "pcb_port") {
         this.portIdToElm.set(element.pcb_port_id, element as PCBPort)
-      }
-    }
-  }
-
-  private _buildViaMap() {
-    for (const element of this.circuitJson) {
-      if (element.type === "pcb_via") {
-        this.viaIdToElm.set(element.pcb_via_id, element as PcbVia)
       }
     }
   }
@@ -74,10 +63,26 @@ export class PcbConnectivityMap {
     }
 
     // A drilled via joins every trace that reaches its barrel, on any layer the barrel spans.
-    for (const via of this.viaIdToElm.values()) {
-      const touching = traceIds.filter((traceId) =>
-        this._doesTraceTouchVia(this.traceIdToElm.get(traceId)!, via),
-      )
+    const traces = Array.from(this.traceIdToElm.values())
+    const traceBounds = traces.map((trace) => this._getTraceCopperBounds(trace))
+    for (const via of this.circuitJson) {
+      if (via.type !== "pcb_via") continue
+      const padRadius = via.outer_diameter / 2
+      const touching: string[] = []
+      for (let i = 0; i < traces.length; i++) {
+        const bounds = traceBounds[i]
+        if (
+          via.x < bounds.minX - padRadius ||
+          via.x > bounds.maxX + padRadius ||
+          via.y < bounds.minY - padRadius ||
+          via.y > bounds.maxY + padRadius
+        ) {
+          continue
+        }
+        if (this._doesTraceTouchVia(traces[i], via)) {
+          touching.push(traces[i].pcb_trace_id)
+        }
+      }
       for (const traceId of touching.slice(1)) {
         connections.push([touching[0], traceId])
       }
@@ -173,6 +178,44 @@ export class PcbConnectivityMap {
       }
     }
     return false
+  }
+
+  /** The box around a trace's route points, grown by half its widest wire. */
+  _getTraceCopperBounds(trace: PCBTrace): {
+    minX: number
+    minY: number
+    maxX: number
+    maxY: number
+  } {
+    const bounds = {
+      minX: Infinity,
+      minY: Infinity,
+      maxX: -Infinity,
+      maxY: -Infinity,
+    }
+    let halfWidth = 0
+    for (const point of trace.route) {
+      const corners: { x: number; y: number }[] = []
+      if (point.route_type === "through_pad") {
+        corners.push(point.start, point.end)
+      } else {
+        corners.push(point)
+      }
+      for (const corner of corners) {
+        bounds.minX = Math.min(bounds.minX, corner.x)
+        bounds.minY = Math.min(bounds.minY, corner.y)
+        bounds.maxX = Math.max(bounds.maxX, corner.x)
+        bounds.maxY = Math.max(bounds.maxY, corner.y)
+      }
+      if (point.route_type !== "via") {
+        halfWidth = Math.max(halfWidth, point.width / 2)
+      }
+    }
+    bounds.minX -= halfWidth
+    bounds.minY -= halfWidth
+    bounds.maxX += halfWidth
+    bounds.maxY += halfWidth
+    return bounds
   }
 
   /**
